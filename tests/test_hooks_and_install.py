@@ -1,5 +1,7 @@
 """Hooks get the real Claude Code payload on stdin; the installer runs in a temp HOME."""
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -9,7 +11,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
+from scripts import install
 from tests.git_bash import BASH
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -703,6 +707,48 @@ class InstallDryRun(unittest.TestCase):
         out = subprocess.run(args + ["--dry-run"], env=env, check=True, capture_output=True, text=True).stdout
         self.assertEqual(self.snapshot(home), before)
         self.assertIn("0 global hooks added", out)
+
+
+class InstallOnAWindowsDrive(unittest.TestCase):
+    VAULT = "/mnt/c/Users/ada/vault"
+
+    def warning(self, vault, distro="", release="6.8.0-generic", ecx="/home/ada/ecx"):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"WSL_DISTRO_NAME": distro}), mock.patch.object(install, "ECX", ecx), \
+             mock.patch.object(install.platform, "uname", return_value=mock.Mock(release=release)), \
+             contextlib.redirect_stdout(out):
+            install.warn_windows_drive(vault)
+        return out.getvalue()
+
+    @unittest.skipIf(os.name == "nt", "Windows resolves /mnt/c to a folder on the current drive")
+    def test_installer_warns_in_wsl_and_keeps_going(self):
+        home = tempfile.mkdtemp()
+        env = {**os.environ, "HOME": home, "USERPROFILE": home, "WSL_DISTRO_NAME": "Ubuntu"}
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "install.py"), "--vault", self.VAULT,
+                              "--name", "Ada", "--dry-run"],
+                             env=env, check=True, capture_output=True, text=True).stdout
+        warnings = [line for line in out.splitlines() if "on a Windows drive" in line]
+        self.assertEqual(len(warnings), 1, out)
+        self.assertIn(self.VAULT, warnings[0])
+        self.assertIn("Nothing was changed", out)
+
+    def test_no_warning_outside_wsl(self):
+        self.assertEqual(self.warning(self.VAULT), "")
+
+    def test_wsl_is_also_recognized_by_its_kernel(self):
+        self.assertIn(self.VAULT, self.warning(self.VAULT, release="5.15.167.4-microsoft-standard-WSL2"))
+
+    def test_only_windows_drives_count(self):
+        for path in ("/home/ada/vault", "/mnt/data/vault", "/mnt/wsl/vault", "/mnt", "/srv/mnt/c/vault"):
+            self.assertEqual(self.warning(path, distro="Ubuntu"), "", path)
+
+    def test_one_line_names_every_path_on_a_windows_drive(self):
+        ecx = "/mnt/d/ecx"
+        self.assertIn(ecx, self.warning("/home/ada/vault", distro="Ubuntu", ecx=ecx))
+        both = self.warning(self.VAULT, distro="Ubuntu", ecx=ecx)
+        self.assertEqual(both.count("\n"), 1, both)
+        self.assertIn(self.VAULT, both)
+        self.assertIn(ecx, both)
 
 
 class Uninstall(unittest.TestCase):
